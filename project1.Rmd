@@ -1,0 +1,385 @@
+---
+title: "Project - Callynet"
+output: html_document
+date: "2025-05-06"
+---
+
+```{r setup, include=FALSE}
+
+
+library(knitr)
+
+# As long as you are working in a Rstudio Project file, you shouldn't need to 'hard code' directories like this 
+# change to your own working directory
+#knitr::opts_knit$set(root.dir = 'C:/Users/doosti/Desktop/MGSC_310')
+
+# set seed to your own favorite number
+set.seed(310)
+options(width=70)
+# if you want to prevent scientific format for numbers use this:
+options(scipen=99)
+
+# general rchunk code options
+opts_chunk$set(tidy.opts=list(width.wrap=50),tidy=FALSE, size = "vsmall")
+opts_chunk$set(message = FALSE,
+               warning = FALSE,
+               cache = TRUE,
+               autodep = TRUE,
+               cache.comments = FALSE,
+               collapse = TRUE,
+               fig.width = 5,  
+               fig.height = 4,
+               fig.align='center')
+
+```
+
+```{r setup_2}
+# load all your libraries here
+library('tidyverse')
+# note, do not run install.packages() inside a code chunk. install them in the console outside of a code chunk.
+library(tidyverse)
+library(rsample)
+library(caret)
+library(randomForest)
+library(corrplot)
+library(ggcorrplot)
+library(ggplot2)
+library(ggridges)
+library(ISLR)
+library(pROC)
+library(forcats)
+library(glmnet)
+library(glmnetUtils)
+library(randomForestExplainer)
+
+```
+
+
+Data Exploration and Cleaning
+```{r}
+employees <- read.csv("datasets/callynet.csv", stringsAsFactors = TRUE)
+
+employees %>% glimpse()
+
+clean_employees <- employees
+# checking for missing values
+colSums(is.na(clean_employees))
+clean_employees <- clean_employees %>%
+  select(-EmployeeNumber, -EmployeeCount, -Over18, -StandardHours)
+
+# looking just at the proportion of employees who did leave 
+table(clean_employees$Attrition)
+summary(clean_employees)
+```
+Visualizing
+```{r}
+# attrition vs department
+ggplot(clean_employees, aes(x = Attrition, fill = Department)) + 
+  geom_bar(position = "dodge") + 
+  scale_fill_brewer(palette = "Blues") +
+  theme_minimal() +
+  labs(x = "Attrition", title = "Departments vs Attrition")
+```
+
+```{r}
+# attrition vs age
+ggplot(subset(clean_employees, Attrition == "Yes"), aes(x = Age, y = MonthlyIncome)) +
+  geom_point(color = "red", alpha = 0.6) +
+  labs(title = "Attrition",
+       x = "Age",
+       y = "Monthly Income") +
+  theme_minimal()
+
+ggplot(subset(clean_employees, Attrition == "No"), aes(x = Age, y = MonthlyIncome)) +
+  geom_point(color = "blue", alpha = 0.6) +
+  labs(title = "No Attrition",
+       x = "Age",
+       y = "Monthly Income") +
+  theme_minimal()
+```
+```{r}
+# satisfaction trends
+satisfaction_summary <- clean_employees %>%
+  group_by(Attrition) %>%
+  summarise(
+    EnvironmentSatisfaction = mean(EnvironmentSatisfaction, na.rm = TRUE),
+    RelationshipSatisfaction = mean(RelationshipSatisfaction, na.rm = TRUE),
+    JobSatisfaction = mean(JobSatisfaction, na.rm = TRUE),
+    WorkLifeBalance = mean(WorkLifeBalance, na.rm = TRUE)
+  ) %>%
+  pivot_longer(
+    cols = -Attrition,
+    names_to = "Category",
+    values_to = "Average"
+  )
+
+ggplot(satisfaction_summary, aes(x = Attrition, y = Average, fill = Attrition)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ Category, scales = "free_y") +
+  scale_fill_manual(values = c("No" = "skyblue", "Yes" = "tomato")) +
+  labs(
+    title = "Average Satisfaction Scores by Attrition Status",
+    x = "Attrition",
+    y = "Average Score (1–4)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    strip.text = element_text(face = "bold", size = 12),
+    legend.position = "none"
+  )
+
+```
+
+
+Feature Engineering
+```{r}
+
+# new features
+
+# how loyal they are to the company
+clean_employees["company_loyalty"] <- clean_employees["YearsAtCompany"]/(clean_employees["TotalWorkingYears"] +1)
+
+# how often they get promotions
+clean_employees["promo_rate"] <- clean_employees["YearsSinceLastPromotion"]/(clean_employees["YearsAtCompany"] +1)
+
+# tenured employees, if employee has been there for a while and has not advanced they may leave
+clean_employees["tenure"] <- 
+  clean_employees["YearsInCurrentRole"]/(clean_employees["YearsAtCompany"] + 1)
+
+# Job satisfaction vs time:
+clean_employees["satisfaction_trend"] <- clean_employees["JobSatisfaction"] / (clean_employees["YearsAtCompany"] + 1)
+
+clean_employees %>% glimpse()
+
+
+```
+
+```{r}
+# scaled
+clean_employees$Education <- factor(clean_employees$Education, levels = 1:5)
+clean_employees$JobLevel <- factor(clean_employees$JobLevel, levels = 1:5)
+
+numerical_vars <- names(select_if(clean_employees, is.numeric))
+clean_employees[numerical_vars] <- scale(clean_employees[numerical_vars])
+
+clean_employees %>% glimpse()
+```
+
+
+```{r}
+# Train/test split
+set.seed(310)
+emp_split <- initial_split(clean_employees, prop = 0.8)
+emp_train <- training(emp_split)
+emp_test <- testing(emp_split)
+
+# All variables - baseline logistic regression
+logit_full <- glm(Attrition ~ ., data = emp_train, family = binomial)
+
+# ROC + Confusion Matrix (Full Logistic - Train)
+scores_train <- predict(logit_full, newdata = emp_train, type = "response")
+train_roc <- roc(emp_train$Attrition, scores_train)
+plot(train_roc, col = "blue", main = "Train ROC - Logistic Regression")
+auc(train_roc)
+pred_train <- factor(ifelse(scores_train > 0.2, "Yes", "No"))
+confusionMatrix(pred_train, emp_train$Attrition, positive = "Yes")
+```
+
+```{r}
+# test set baseline logistic regression
+scores_test <- predict(logit_full, newdata = emp_test, type = "response")
+test_roc <- roc(emp_test$Attrition, scores_test)
+plot(test_roc, col = "blue", main = "Test ROC - Logistic Regression")
+auc(test_roc)
+pred_test <- factor(ifelse(scores_test > 0.2, "Yes", "No"))
+confusionMatrix(pred_test, emp_test$Attrition, positive = "Yes")
+
+coef(logit_full)
+```
+
+```{r}
+# plotting most significant features
+
+logit_sum <- summary(logit_full)
+coefs <- logit_sum$coefficients
+
+
+
+most_sig <- data.frame(
+  Feature = rownames(coefs),
+  p_value = coefs[, "Pr(>|z|)"]
+)
+
+
+most_sig <- most_sig[most_sig$Feature != "(Intercept)", ]
+most_sig$log_p <- -log10(most_sig$p_value)
+
+# Select top 10 most significant
+top10 <- most_sig[order(-most_sig$log_p), ][1:10, ]
+
+
+# Create plot
+ggplot(top10, aes(x = reorder(Feature, log_p), y = log_p)) +
+  geom_col(fill = "skyblue") +
+  coord_flip() +
+  labs(title = "Top 10 Most Statistically Significant Features - Logistic Regression",
+       x = "Feature",
+       y = expression(-log[10](p-value))) +
+  theme_minimal(base_size = 14)
+
+```
+
+
+
+
+```{r}
+# lasso regression
+lasso_mod <- cv.glmnet(Attrition ~.,
+                      data = emp_train,
+                      family = "binomial",
+                      alpha = 1
+)
+
+plot(lasso_mod)
+
+lasso_coefs_1se <- data.frame(
+  lasso_1se = coef(lasso_mod, s = lasso_mod$lambda.1se) %>% 
+    round(3) %>% as.matrix() 
+) %>% rename(lasso_1se = 1) %>% filter(lasso_1se != 0) %>%
+  rownames_to_column(var = "Feature")
+print(lasso_coefs_1se)
+
+
+x_train <- model.matrix(Attrition ~ ., data = emp_train)[, -1]
+x_test  <- model.matrix(Attrition ~ ., data = emp_test)[, -1]
+
+selected_vars_1se <- lasso_coefs_1se %>%
+  filter(Feature != "(Intercept)") %>%
+  pull(Feature)
+
+valid_selected_vars <- intersect(selected_vars_1se, colnames(x_train))
+
+x_train_selected <- x_train[, valid_selected_vars, drop = FALSE]
+x_test_selected  <- x_test[, valid_selected_vars, drop = FALSE]
+
+train_selected <- data.frame(Attrition = emp_train$Attrition, x_train_selected)
+test_selected  <- data.frame(x_test_selected)
+
+
+# plotting most impactful coefficients
+lasso_coefs_1se <- coef(lasso_mod, s = "lambda.1se") %>%
+  as.matrix() %>%
+  as.data.frame() %>%
+  rownames_to_column(var = "Feature") %>%
+  rename(Coefficient = 2) %>%
+  filter(Coefficient != 0, Feature != "(Intercept)")
+
+lasso_coefs_1se <- lasso_coefs_1se %>%
+  arrange(Coefficient)
+
+ggplot(lasso_coefs_1se, aes(x = reorder(Feature, Coefficient), y = Coefficient)) +
+  geom_col(fill = "skyblue") +
+  coord_flip() +
+  labs(title = "Lasso Coefficients at Lambda.1se",
+       x = "Feature",
+       y = "Coefficient Value") +
+  theme_minimal() +
+  theme(
+    axis.text = element_text(size = 10),
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+```
+
+```{r}
+# looking at all non zero coefficients
+lasso_coefs_1se <- data.frame(
+  lasso_1se = coef(lasso_mod, s = lasso_mod$lambda.1se) %>% 
+    round(3) %>% as.matrix() 
+) %>% rename(lasso_1se = 1) %>% filter(lasso_1se != 0) %>%
+  rownames_to_column(var = "Feature")
+print(lasso_coefs_1se)
+
+```
+
+```{r}
+# lasso regularized logistic regression model - training set
+
+logit_selected <- glm(Attrition ~ ., data = train_selected, family = binomial)
+
+logit_train_pred <- predict(logit_selected, newdata = train_selected, type = "response")
+
+train_roc <- roc(emp_train$Attrition, logit_train_pred)
+plot(train_roc, main = "Train ROC - Logistic Regression (lambda.1se)")
+auc(train_roc)
+
+pred_train_logit <- ifelse(logit_train_pred > 0.2, "Yes", "No")
+cm_train_logit <- confusionMatrix(factor(pred_train_logit, levels = c("No", "Yes")),
+                                  emp_train$Attrition)
+print(cm_train_logit)
+
+```
+
+```{r}
+# lasso regularized logistic regression model - testing set
+
+logit_test_pred <- predict(logit_selected, newdata = test_selected, type = "response")
+
+test_roc <- roc(emp_test$Attrition, logit_test_pred)
+plot(test_roc, main = "Test ROC - Logistic Regression (lambda.1se)")
+auc(test_roc)
+
+pred_test_logit <- ifelse(logit_test_pred > 0.2, "Yes", "No")
+cm_test_logit <- confusionMatrix(factor(pred_test_logit, levels = c("No", "Yes")),
+                                 emp_test$Attrition)
+print(cm_test_logit)
+
+cm_df <- as.data.frame(as.table(cm_test_logit))
+
+ggplot(cm_df, aes(x = Prediction, y = Reference, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Freq), size = 6) +
+  scale_fill_gradient(low = "white", high = "blue") +
+  labs(title = "Confusion Matrix - Logistic Regression (lambda.1se)") +
+  theme_minimal(base_size = 14)
+
+
+
+library(broom)
+library(dplyr)
+
+
+logit_summary <- tidy(logit_selected) %>%
+  filter(term != "(Intercept)") %>% 
+  mutate(abs_estimate = abs(estimate))  
+top_by_coef <- logit_summary %>%
+  arrange(desc(abs_estimate)) %>%
+  slice(1:10)
+
+ggplot(top_by_coef, aes(x = reorder(term, estimate), y = estimate, fill = estimate > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "skyblue", "FALSE" = "tomato")) +
+  labs(
+    title = "Top 10 Coefficients by Magnitude (Log-Odds)",
+    x = "Feature",
+    y = "Estimate (Log-Odds)",
+    fill = "Positive Effect"
+  ) +
+  theme_minimal()
+
+```
+```{r}
+# Random Forest
+rf_attrition <- randomForest(Attrition ~ ., data = emp_train, ntree = 500, mtry = 4, importance = TRUE)
+
+scores_test_rf <- predict(rf_attrition, newdata = emp_test, type = "prob")[, "Yes"]
+test_roc_rf <- roc(emp_test$Attrition, scores_test_rf)
+plot(test_roc_rf, col = "blue", main = "Test ROC - Random Forest")
+auc(test_roc_rf)
+
+pred_test_rf <- factor(ifelse(scores_test_rf > 0.2, "Yes", "No"))
+confusionMatrix(pred_test_rf, emp_test$Attrition, positive = "Yes")
+plot_min_depth_distribution(rf_attrition)
+```
+
+
